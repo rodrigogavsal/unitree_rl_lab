@@ -17,7 +17,16 @@ from isaaclab.utils import configclass
 
 from unitree_rl_lab.assets.robots import unitree_actuators
 
-UNITREE_MODEL_DIR = "/workspace/tus_repositorios/unitree_model"  # Replace with the actual path to your unitree_model directory
+# 1. Si existe la variable de entorno, úsala
+# 2. Si estamos dentro de Docker, usa la ruta del contenedor
+# 3. Si estamos en el servidor o en local, calcúlala relativa a esta carpeta
+if os.path.exists("/workspace/tus_repositorios/unitree_model"):
+    UNITREE_MODEL_DIR = "/workspace/tus_repositorios/unitree_model"
+elif os.path.exists(os.path.expanduser("~/workspace_server/unitree_model")):
+    UNITREE_MODEL_DIR = os.path.expanduser("~/workspace_server/unitree_model")
+else:
+    # Ruta relativa (unitree_model al lado de unitree_rl_lab)
+    UNITREE_MODEL_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../unitree_model"))
 UNITREE_ROS_DIR = "path/to/unitree_ros"  # Replace with the actual path to your unitree_ros package
 
 
