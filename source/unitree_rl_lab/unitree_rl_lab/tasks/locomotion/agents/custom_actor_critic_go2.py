@@ -6,6 +6,10 @@ from rsl_rl.modules.actor_critic import ActorCritic
 from rsl_rl.networks import MLP
 from rsl_rl.utils import unpad_trajectories  
 
+# Patch for backward compatibility with older versions of rsl_rl (server-side)
+if not hasattr(ActorCritic, "update_distribution"):
+    ActorCritic.update_distribution = ActorCritic._update_distribution
+
 
 class CustomActorCriticRNNLidar(ActorCriticRecurrent):
     PROPRIO_DIM = 45

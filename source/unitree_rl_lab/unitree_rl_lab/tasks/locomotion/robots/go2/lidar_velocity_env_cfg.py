@@ -1,4 +1,5 @@
 import math
+import torch
 
 import isaaclab.sim as sim_utils
 import isaaclab.terrains as terrain_gen
@@ -20,6 +21,46 @@ from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 
 from unitree_rl_lab.assets.robots.unitree import UNITREE_GO2_CFG as ROBOT_CFG
 from unitree_rl_lab.tasks.locomotion import mdp
+
+def robust_height_scan(env, sensor_cfg) -> torch.Tensor:
+    scan = mdp.height_scan(env, sensor_cfg)
+
+    if env.scene.num_envs <= 32:
+        return scan
+
+    progreso = env.episode_length_buf.float() / (env.max_episode_length / 2.0)
+    ruido_multiplier = torch.clamp(progreso, 0.0, 1.0).unsqueeze(1)
+    
+    if "log" not in env.extras:
+        env.extras["log"] = {}
+    env.extras["log"]["Curriculum/lidar_noise_multiplier"] = ruido_multiplier.mean().item()
+
+    if torch.max(ruido_multiplier) <= 0.0:
+        return scan
+
+    # A. Ruido estático de sensor
+    sensor_noise = (torch.rand_like(scan) * 0.03) - 0.015
+    scan = scan + (sensor_noise * ruido_multiplier)
+
+    # 2. Probabilidades
+    prob = torch.rand(scan.shape[0], 1, device=scan.device)
+    
+    # 3. Escalado
+    max_blind_prob = 0.05 * ruido_multiplier 
+    max_offset_prob = 0.25 * ruido_multiplier 
+    
+    blind_mask = prob < max_blind_prob                     
+    offset_mask = (prob >= max_blind_prob) & (prob < (max_blind_prob + max_offset_prob)) 
+    
+    # 4. Ceguera temporal
+    blind_noise = (torch.rand_like(scan) * 2.0) - 1.0
+    scan = torch.where(blind_mask, blind_noise, scan)
+    
+    # 5. Map Drift (Desplazamiento Z global)
+    global_z_drift = (torch.rand(scan.shape[0], 1, device=scan.device) * 0.20) - 0.10
+    scan = torch.where(offset_mask, scan + global_z_drift, scan)
+    
+    return scan
 
 COBBLESTONE_ROAD_CFG = terrain_gen.TerrainGeneratorCfg(
     size=(8.0, 8.0),
@@ -47,7 +88,7 @@ COBBLESTONE_ROAD_CFG = terrain_gen.TerrainGeneratorCfg(
         ),
         "pyramid_stairs": terrain_gen.MeshPyramidStairsTerrainCfg(
             proportion=0.2,
-            step_height_range=(0.05, 0.23),
+            step_height_range=(0.05, 0.25),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,
@@ -55,7 +96,7 @@ COBBLESTONE_ROAD_CFG = terrain_gen.TerrainGeneratorCfg(
         ),
         "pyramid_stairs_inv": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
             proportion=0.2,
-            step_height_range=(0.05, 0.23),
+            step_height_range=(0.05, 0.25),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,
@@ -217,31 +258,24 @@ class ObservationsCfg:
     
     @configclass
     class PolicyCfg(ObsGroup):
-        """Observations for policy group."""
-        # -- PROPIOCEPCIÓN (Le indicamos a cada uno que guarde 5 pasos de historial) --
-        base_ang_vel = ObsTerm(func=mdp.base_ang_vel, scale=0.2, clip=(-100, 100), noise=Unoise(n_min=-0.2, n_max=0.2), history_length=5)
-        projected_gravity = ObsTerm(func=mdp.projected_gravity, clip=(-100, 100), noise=Unoise(n_min=-0.05, n_max=0.05), history_length=5)
-        velocity_commands = ObsTerm(
-            func=mdp.generated_commands, clip=(-100, 100), params={"command_name": "base_velocity"}, history_length=5
-        )
-        joint_pos_rel = ObsTerm(func=mdp.joint_pos_rel, clip=(-100, 100), noise=Unoise(n_min=-0.01, n_max=0.01), history_length=5)
-        joint_vel_rel = ObsTerm(
-            func=mdp.joint_vel_rel, scale=0.05, clip=(-100, 100), noise=Unoise(n_min=-1.5, n_max=1.5), history_length=5
-        )
-        last_action = ObsTerm(func=mdp.last_action, clip=(-100, 100), history_length=5)
+        base_ang_vel = ObsTerm(func=mdp.base_ang_vel, scale=0.2, clip=(-100, 100), noise=Unoise(n_min=-0.2, n_max=0.2), history_length=10)
+        projected_gravity = ObsTerm(func=mdp.projected_gravity, clip=(-100, 100), noise=Unoise(n_min=-0.05, n_max=0.05), history_length=10)
+        velocity_commands = ObsTerm(func=mdp.generated_commands, clip=(-100, 100), params={"command_name": "base_velocity"}, history_length=10)
+        joint_pos_rel = ObsTerm(func=mdp.joint_pos_rel, clip=(-100, 100), noise=Unoise(n_min=-0.01, n_max=0.01), history_length=10)
+        joint_vel_rel = ObsTerm(func=mdp.joint_vel_rel, scale=0.05, clip=(-100, 100), noise=Unoise(n_min=-1.5, n_max=1.5), history_length=10)
+        last_action = ObsTerm(func=mdp.last_action, clip=(-100, 100), history_length=10)
 
-        # -- EXTEROCEPCIÓN (El mapa de alturas SIN historial -> history_length=0) --
         height_scanner = ObsTerm(
-            func=mdp.height_scan,
+            func=robust_height_scan,
             params={"sensor_cfg": SceneEntityCfg("height_scanner")},
             clip=(-1.0, 5.0),
-            noise=Unoise(n_min=-0.05, n_max=0.05),
-            history_length=0  # <-- Solo el instante actual
+            history_length=0  
         )
 
         def __post_init__(self):
             self.enable_corruption = True
             self.concatenate_terms = True
+
 
     # Asignamos la política
     policy: PolicyCfg = PolicyCfg()
@@ -254,19 +288,22 @@ class ObservationsCfg:
         base_ang_vel = ObsTerm(func=mdp.base_ang_vel, scale=0.2, clip=(-100, 100))
         projected_gravity = ObsTerm(func=mdp.projected_gravity, clip=(-100, 100))
         velocity_commands = ObsTerm(
-            func=mdp.generated_commands, clip=(-100, 100), params={"command_name": "base_velocity"}
+            func=mdp.generated_commands, 
+            clip=(-100, 100), 
+            params={"command_name": "base_velocity"}
         )
         joint_pos_rel = ObsTerm(func=mdp.joint_pos_rel, clip=(-100, 100))
         joint_vel_rel = ObsTerm(func=mdp.joint_vel_rel, scale=0.05, clip=(-100, 100))
         joint_effort = ObsTerm(func=mdp.joint_effort, scale=0.01, clip=(-100, 100))
         last_action = ObsTerm(func=mdp.last_action, clip=(-100, 100))
-        height_scanner = ObsTerm(func=mdp.height_scan,
+        height_scanner = ObsTerm(
+            func=mdp.height_scan,
             params={"sensor_cfg": SceneEntityCfg("height_scanner")},
             clip=(-1.0, 5.0),
         )
 
         def __post_init__(self):
-            self.history_length = 5
+            self.history_length = 0
 
     # privileged observations
     critic: CriticCfg = CriticCfg()
@@ -289,10 +326,10 @@ class RewardsCfg:
     base_angular_velocity = RewTerm(func=mdp.ang_vel_xy_l2, weight=-0.05)
     joint_vel = RewTerm(func=mdp.joint_vel_l2, weight=-0.001)
     joint_acc = RewTerm(func=mdp.joint_acc_l2, weight=-2.5e-7)
-    joint_torques = RewTerm(func=mdp.joint_torques_l2, weight=-2e-4)
+    joint_torques = RewTerm(func=mdp.joint_torques_l2, weight=-1e-4)
     action_rate = RewTerm(func=mdp.action_rate_l2, weight=-0.1)
     dof_pos_limits = RewTerm(func=mdp.joint_pos_limits, weight=-10.0)
-    energy = RewTerm(func=mdp.energy, weight=-2e-5)
+    energy = RewTerm(func=mdp.energy, weight=-1e-5)
 
     # -- robot
     flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-2.5)
@@ -310,7 +347,7 @@ class RewardsCfg:
     # -- feet
     feet_air_time = RewTerm(
         func=mdp.feet_air_time,
-        weight=0.1,
+        weight=0.5,
         params={
             "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
             "command_name": "base_velocity",
@@ -348,6 +385,42 @@ class RewardsCfg:
             "sensor_cfg": SceneEntityCfg("contact_forces", body_names=["Head_.*", ".*_hip", ".*_thigh", ".*_calf"]),
         },
     )
+
+    feet_height_body = RewTerm(
+        func=mdp.feet_height_body,  
+        weight=-0.5,  
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*_foot"),
+            "command_name": "base_velocity", 
+            "target_height": 0.08,  
+            "tanh_mult": 1.0,
+        },
+    )
+
+    feet_stumble = RewTerm(
+        func=mdp.feet_stumble,
+        weight=-1.0,
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot")},
+    )
+
+    feet_contact_without_cmd = RewTerm(
+        func=mdp.feet_contact_without_cmd,
+        weight=0.2,  
+        params={
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
+            "command_name": "base_velocity"
+        },
+    )
+
+    feet_too_near = RewTerm(
+        func=mdp.feet_too_near,
+        weight=-0.5,
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*_foot"),
+            "threshold": 0.10  
+        },
+    )
+
 
 
 @configclass
