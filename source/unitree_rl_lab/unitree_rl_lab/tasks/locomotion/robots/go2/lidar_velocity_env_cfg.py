@@ -25,18 +25,16 @@ from unitree_rl_lab.tasks.locomotion import mdp
 def robust_height_scan(env, sensor_cfg) -> torch.Tensor:
     scan = mdp.height_scan(env, sensor_cfg)
 
-    if env.scene.num_envs <= 32:
+    policy_obs_cfg = getattr(getattr(getattr(env, "cfg", None), "observations", None), "policy", None)
+    if not getattr(policy_obs_cfg, "enable_corruption", True):
         return scan
 
     progreso = env.episode_length_buf.float() / (env.max_episode_length / 2.0)
     ruido_multiplier = torch.clamp(progreso, 0.0, 1.0).unsqueeze(1)
-    
+
     if "log" not in env.extras:
         env.extras["log"] = {}
-    env.extras["log"]["Curriculum/lidar_noise_multiplier"] = ruido_multiplier.mean().item()
-
-    if torch.max(ruido_multiplier) <= 0.0:
-        return scan
+    env.extras["log"]["Curriculum/lidar_noise_multiplier"] = ruido_multiplier.mean().detach()
 
     # A. Ruido estático de sensor
     sensor_noise = (torch.rand_like(scan) * 0.03) - 0.015
@@ -493,3 +491,4 @@ class RobotPlayEnvCfg(RobotEnvCfg):
         self.scene.terrain.terrain_generator.num_rows = 2
         self.scene.terrain.terrain_generator.num_cols = 1
         self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges
+        self.observations.policy.height_scanner.func = mdp.height_scan

@@ -30,11 +30,22 @@ parser.add_argument(
     help="Use the pre-trained checkpoint from Nucleus.",
 )
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
+parser.add_argument(
+    "--exp_cfg",
+    type=str,
+    default=None,
+    help="Path to an experiment YAML file overriding policy, PPO, and env settings.",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
+
+if args_cli.exp_cfg is not None:
+    from unitree_rl_lab.utils.experiment_cfg import resolve_task_from_experiment
+
+    args_cli.task = resolve_task_from_experiment(args_cli.exp_cfg, args_cli.task)
 # always enable cameras to record video
 if args_cli.video:
     args_cli.enable_cameras = True
@@ -51,6 +62,10 @@ import time
 import torch
 
 from rsl_rl.runners import OnPolicyRunner
+from unitree_rl_lab.architectures import register_all_architectures
+from unitree_rl_lab.utils.experiment_cfg import apply_experiment_yaml
+
+register_all_architectures()
 
 import isaaclab_tasks  # noqa: F401
 from isaaclab.envs import DirectMARLEnv, multi_agent_to_single_agent
@@ -76,6 +91,12 @@ def main():
     )
     agent_cfg: RslRlOnPolicyRunnerCfg = cli_args.parse_rsl_rl_cfg(args_cli.task, args_cli)
 
+    play_num_envs = env_cfg.scene.num_envs
+    if args_cli.exp_cfg is not None:
+        apply_experiment_yaml(env_cfg, agent_cfg, args_cli.exp_cfg)
+        env_cfg.scene.num_envs = play_num_envs
+        agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
+
     # specify directory for logging experiments
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)
     log_root_path = os.path.abspath(log_root_path)
@@ -91,6 +112,14 @@ def main():
         resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
     log_dir = os.path.dirname(resume_path)
+
+    if args_cli.exp_cfg is None:
+        saved_exp_yaml = os.path.join(log_dir, "params", "experiment.yaml")
+        if os.path.isfile(saved_exp_yaml):
+            print(f"[INFO] Applying saved experiment YAML: {saved_exp_yaml}")
+            apply_experiment_yaml(env_cfg, agent_cfg, saved_exp_yaml)
+            env_cfg.scene.num_envs = play_num_envs
+            agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
@@ -146,10 +175,13 @@ def main():
     else:
         normalizer = None
 
-    # export policy to onnx/jit
+    # export policy to onnx/jit (optional: custom architectures should use export_policy.py)
     export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
-    export_policy_as_jit(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.pt")
-    export_policy_as_onnx(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.onnx")
+    try:
+        export_policy_as_jit(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.pt")
+        export_policy_as_onnx(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.onnx")
+    except Exception as exc:
+        print(f"[WARNING] Skipping built-in JIT/ONNX export (use export_policy.py for custom architectures): {exc}")
 
     dt = env.unwrapped.step_dt
 

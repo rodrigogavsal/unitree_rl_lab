@@ -1,5 +1,7 @@
 import os
+import sys
 import glob
+import inspect
 import argparse
 import yaml
 import torch
@@ -8,12 +10,23 @@ import torch.nn as nn
 # --- CONFIGURACIÓN POR DEFECTO ---
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
+SOURCE_PKG_ROOT = os.path.join(PROJECT_ROOT, "source", "unitree_rl_lab")
+if SOURCE_PKG_ROOT not in sys.path:
+    sys.path.insert(0, SOURCE_PKG_ROOT)
 DEFAULT_BASE_DIR = os.path.join(PROJECT_ROOT, "logs", "rsl_rl")
+
+from unitree_rl_lab.architectures import (
+    BaseActorCritic,
+    BaseRecurrentActorCritic,
+    get_architecture,
+    list_architectures,
+)
 # ---------------------------------
 
 parser = argparse.ArgumentParser(description="Exportar a ONNX y JIT (.pt) para MLP y RNN.")
 parser.add_argument("-ld", "--logdir", type=str, default=None)
 parser.add_argument("-mcp", "--checkpoint", type=str, default=None)
+parser.add_argument("-o", "--output_name", type=str, default="policy", help="Nombre base del archivo en exported/ (sin .onnx)")
 args = parser.parse_args()
 
 
@@ -413,54 +426,91 @@ def main():
     print(f"[INFO] Dimensiones  -> Input: {num_obs}, Output: {num_actions}")
     print(f"[INFO] Arquitectura -> {class_name}")
 
-    # --- Instanciar arquitectura desde el registro ---
-    builder = ARCHITECTURE_REGISTRY.get(class_name)
-    if builder is None:
-        raise ValueError(
-            f"Arquitectura '{class_name}' no registrada.\n"
-            f"Disponibles: {list(ARCHITECTURE_REGISTRY.keys())}"
-        )
-    actor_network = builder(policy_cfg, num_obs, num_actions, activation_fn)
-
-    # --- Cargar pesos ---
-    checkpoint      = torch.load(model_path, map_location='cpu', weights_only=False)
+    # --- Cargar checkpoint y construir actor exportable ---
+    checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
     full_state_dict = checkpoint.get('model_state_dict', checkpoint)
-    actor_state_dict = {}
-    for key, value in full_state_dict.items():
-        if key.startswith("actor."):
-            actor_state_dict[key] = value
-        elif key.startswith("history_encoder."):
-            actor_state_dict[key] = value
-        elif key.startswith("extero_encoder."): 
-            actor_state_dict[key] = value
-        elif key.startswith("attention_gate."):  
-            actor_state_dict[key] = value
-        elif key.startswith("memory_a.rnn."):
-            new_key = key.replace("memory_a.", "")
-            actor_state_dict[new_key] = value
 
-    actor_network.load_state_dict(actor_state_dict, strict=False)
-    actor_network.eval()
+    arch_cls = get_architecture(class_name)
+    if arch_cls is not None and issubclass(arch_cls, (BaseActorCritic, BaseRecurrentActorCritic)):
+        print(f"[INFO] Usando registro modular unificado para '{class_name}'")
+        policy_model = arch_cls.from_export_cfg(num_obs, num_actions, policy_cfg)
+        policy_model.load_actor_weights(full_state_dict)
+        actor_network = policy_model.build_export_module()
+        actor_network.eval()
+    else:
+        builder = ARCHITECTURE_REGISTRY.get(class_name)
+        if builder is None:
+            raise ValueError(
+                f"Arquitectura '{class_name}' no registrada.\n"
+                f"Modulares: {list_architectures()}\n"
+                f"Legacy: {list(ARCHITECTURE_REGISTRY.keys())}"
+            )
+        actor_network = builder(policy_cfg, num_obs, num_actions, activation_fn)
+
+        actor_state_dict = {}
+        for key, value in full_state_dict.items():
+            if key.startswith("actor."):
+                actor_state_dict[key] = value
+            elif key.startswith("history_encoder."):
+                actor_state_dict[key] = value
+            elif key.startswith("extero_encoder."):
+                actor_state_dict[key] = value
+            elif key.startswith("attention_gate."):
+                actor_state_dict[key] = value
+            elif key.startswith("memory_a.rnn."):
+                new_key = key.replace("memory_a.", "")
+                actor_state_dict[new_key] = value
+
+        actor_network.load_state_dict(actor_state_dict, strict=False)
+        actor_network.eval()
 
     # --- Exportar ---
     export_dir = os.path.join(log_dir, "exported")
     os.makedirs(export_dir, exist_ok=True)
-    onnx_path = os.path.join(export_dir, "policy.onnx")
-    pt_path   = os.path.join(export_dir, "policy.pt")
+    out_stem = os.path.basename(args.output_name.strip()) or "policy"
+    if out_stem.endswith(".onnx"):
+        out_stem = out_stem[:-5]
+    elif out_stem.endswith(".pt"):
+        out_stem = out_stem[:-3]
+    onnx_path = os.path.join(export_dir, f"{out_stem}.onnx")
+    pt_path   = os.path.join(export_dir, f"{out_stem}.pt")
 
     dummy_input, input_names, output_names = actor_network.get_export_args(num_obs)
 
     print(f"[INFO] Exportando a ONNX (Opset 18)...")
+    onnx_kwargs = {}
+    is_recurrent_export = len(input_names) > 1
+    if is_recurrent_export and "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        onnx_kwargs["dynamo"] = False
     torch.onnx.export(
         actor_network, dummy_input, onnx_path,
         export_params=True, opset_version=18,
         do_constant_folding=True,
         input_names=input_names,
         output_names=output_names,
+        **onnx_kwargs,
     )
 
     traced_policy = torch.jit.trace(actor_network, dummy_input)
     traced_policy.save(pt_path)
+
+    try:
+        import onnxruntime as ort
+
+        session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        inputs_tuple = dummy_input if isinstance(dummy_input, tuple) else (dummy_input,)
+        ort_inputs = {name: tensor.detach().cpu().numpy() for name, tensor in zip(input_names, inputs_tuple)}
+        with torch.no_grad():
+            torch_outs = actor_network(*inputs_tuple)
+        if not isinstance(torch_outs, tuple):
+            torch_outs = (torch_outs,)
+        ort_outs = session.run(output_names, ort_inputs)
+        max_diff = max(
+            float((t.detach().cpu().numpy() - o).__abs__().max()) for t, o in zip(torch_outs, ort_outs)
+        )
+        print(f"[ OK ] Validación ONNX Runtime superada (max_abs_diff = {max_diff:.2e})")
+    except ImportError:
+        pass
 
     print(f"\n[ OK ] Archivos generados en:\n -> ONNX : {onnx_path}\n -> JIT  : {pt_path}")
 

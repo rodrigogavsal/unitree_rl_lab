@@ -42,12 +42,29 @@ parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy 
 parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
+parser.add_argument(
+    "--reset_curriculum",
+    action="store_true",
+    default=False,
+    help="When using --resume, skip restoring saved curriculum state (terrain levels, velocity command ranges, step counters).",
+)
+parser.add_argument(
+    "--exp_cfg",
+    type=str,
+    default=None,
+    help="Path to an experiment YAML file (with optional extends:) overriding policy, PPO, and env settings.",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
 argcomplete.autocomplete(parser)
 args_cli, hydra_args = parser.parse_known_args()
+
+if args_cli.exp_cfg is not None:
+    from unitree_rl_lab.utils.experiment_cfg import resolve_task_from_experiment
+
+    args_cli.task = resolve_task_from_experiment(args_cli.exp_cfg, args_cli.task)
 
 # always enable cameras to record video
 if args_cli.video:
@@ -91,11 +108,11 @@ import shutil
 import torch
 from datetime import datetime
 
-from rsl_rl.runners import OnPolicyRunner  # TODO: Consider printing the experiment name in the terminal.
-from unitree_rl_lab.tasks.locomotion.agents.custom_actor_critic_go2 import  CustomActorCriticBlind, CustomActorCriticLidar
-import rsl_rl.runners.on_policy_runner as _rsl_runner_module
-_rsl_runner_module.CustomActorCriticBlind = CustomActorCriticBlind
-_rsl_runner_module.CustomActorCriticLidar = CustomActorCriticLidar
+from unitree_rl_lab.architectures import register_all_architectures
+from unitree_rl_lab.utils.curriculum_runner import CurriculumAwareOnPolicyRunner  # TODO: Consider printing the experiment name in the terminal.
+from unitree_rl_lab.utils.experiment_cfg import apply_experiment_yaml, save_resolved_experiment_yaml
+
+register_all_architectures()
 
 import isaaclab_tasks  # noqa: F401
 from isaaclab.envs import (
@@ -123,6 +140,10 @@ torch.backends.cudnn.benchmark = False
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Train with RSL-RL agent."""
+    resolved_exp_cfg = None
+    if args_cli.exp_cfg is not None:
+        resolved_exp_cfg = apply_experiment_yaml(env_cfg, agent_cfg, args_cli.exp_cfg)
+
     # override configurations with non-hydra CLI arguments
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
@@ -184,18 +205,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
 
     # create runner from rsl-rl
-    runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+    runner = CurriculumAwareOnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
     # load the checkpoint
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
-        runner.load(resume_path)
+        runner.load(resume_path, restore_curriculum=not args_cli.reset_curriculum)
 
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+    if resolved_exp_cfg is not None:
+        save_resolved_experiment_yaml(resolved_exp_cfg, os.path.join(log_dir, "params", "experiment.yaml"))
     export_deploy_cfg(env.unwrapped, log_dir)
     # copy the environment configuration file to the log directory
     shutil.copy(
