@@ -129,10 +129,18 @@ def foot_clearance_reward(
 
 
 def feet_too_near(
-    env: ManagerBasedRLEnv, threshold: float = 0.2, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+    env: ManagerBasedRLEnv,
+    threshold: float = 0.2,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    all_pairs: bool = False,
 ) -> torch.Tensor:
     asset: Articulation = env.scene[asset_cfg.name]
     feet_pos = asset.data.body_pos_w[:, asset_cfg.body_ids, :]
+    if all_pairs and feet_pos.shape[1] > 2:
+        num_feet = feet_pos.shape[1]
+        i, j = torch.triu_indices(num_feet, num_feet, offset=1, device=feet_pos.device)
+        distances = torch.norm(feet_pos[:, i, :] - feet_pos[:, j, :], dim=-1)
+        return (threshold - distances).clamp(min=0.0).sum(dim=-1)
     distance = torch.norm(feet_pos[:, 0] - feet_pos[:, 1], dim=-1)
     return (threshold - distance).clamp(min=0)
 

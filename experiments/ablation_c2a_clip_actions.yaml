@@ -1,0 +1,6 @@
+extends: base_lidar.yaml
+
+runner:
+  seed: 42
+  run_name: ablation_c2a_clip_actions
+  clip_actions: 10.0

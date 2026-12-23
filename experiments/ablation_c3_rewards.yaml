@@ -1,0 +1,16 @@
+extends: base_lidar.yaml
+
+runner:
+  seed: 42
+  run_name: ablation_c3_rewards
+
+env:
+  rewards:
+    feet_too_near:
+      params:
+        all_pairs: true
+    feet_height_body: 0.0
+    feet_air_time: 0.1
+    joint_pos:
+      params:
+        stand_still_scale: 1.0

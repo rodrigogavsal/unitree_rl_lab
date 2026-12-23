@@ -1,0 +1,24 @@
+extends: base_lidar.yaml
+
+runner:
+  seed: 42
+  run_name: ablation_c1_curriculum
+
+env:
+  commands:
+    base_velocity:
+      heading_command: true
+      rel_heading_envs: 0.5
+      heading_control_stiffness: 0.5
+      ranges:
+        heading: [-3.14159265, 3.14159265]
+      limit_ranges:
+        heading: [-3.14159265, 3.14159265]
+  curriculum:
+    terrain_levels:
+      func: terrain_levels_vel_perf
+      params:
+        reward_term_name: track_lin_vel_xy
+        up_threshold: 0.80
+        down_threshold: 0.50
+        min_distance: 2.0

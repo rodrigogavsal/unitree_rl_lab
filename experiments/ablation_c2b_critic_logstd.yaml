@@ -1,0 +1,9 @@
+extends: base_lidar.yaml
+
+runner:
+  seed: 42
+  run_name: ablation_c2b_critic_logstd
+
+policy:
+  critic_obs_normalization: true
+  noise_std_type: log
