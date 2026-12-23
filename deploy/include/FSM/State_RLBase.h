@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "FSMState.h"
 #include "isaaclab/envs/mdp/actions/joint_actions.h"
 #include "isaaclab/envs/mdp/terminations.h"
@@ -32,10 +34,12 @@ public:
             
             if (env->alg) { env->alg->reset_state(); }
             env->reset();
+            if (on_enter_callback) { on_enter_callback(); }
             auto sleepTill = clock::now() + dt;
             
             while (policy_thread_running){
                 env->step();
+                if (on_step_callback) { on_step_callback(); }
                 auto now = clock::now();
             if (now >= sleepTill) {
                 // Si la IA tardó demasiado, reseteamos la línea temporal
@@ -56,7 +60,13 @@ public:
         if (policy_thread.joinable()) {
             policy_thread.join();
         }
+        if (on_exit_callback) { on_exit_callback(); }
     }
+
+protected:
+    std::function<void()> on_enter_callback;
+    std::function<void()> on_step_callback;
+    std::function<void()> on_exit_callback;
 
 private:
     std::unique_ptr<isaaclab::ManagerBasedRLEnv> env;

@@ -43,6 +43,8 @@ inline std::filesystem::path bin_path;
 inline std::filesystem::path proj_dir;
 inline std::filesystem::path config_dir;
 inline std::string target_dir_name = "";
+inline std::string policy_file = "";
+inline std::string telemetry_csv = "";
 inline YAML::Node config;
 
 inline std::filesystem::path get_bin_path() {
@@ -143,6 +145,8 @@ inline po::variables_map helper(int argc, char** argv) {
         ("network,n", po::value<std::string>()->default_value(""), "dds network interface")
         ("domain,i", po::value<int>()->default_value(1), "dds domain id (1 for MuJoCo, 0 for real robot)")
         ("dir,d", po::value<std::string>(), "Specify policy directory name (e.g. 2026-01-23_19-06-30)")
+        ("policy,p", po::value<std::string>(), "Optional ONNX filename inside exported/ or absolute path")
+        ("telemetry,t", po::value<std::string>(), "Optional CSV output path for 50 Hz RL telemetry")
         ;
 
     po::variables_map vm;
@@ -161,6 +165,12 @@ inline po::variables_map helper(int argc, char** argv) {
     }
     if (vm.count("dir")) {
         target_dir_name = vm["dir"].as<std::string>();
+    }
+    if (vm.count("policy")) {
+        policy_file = vm["policy"].as<std::string>();
+    }
+    if (vm.count("telemetry")) {
+        telemetry_csv = vm["telemetry"].as<std::string>();
     }
 
 #ifndef NDEBUG

@@ -44,9 +44,8 @@ target_link_libraries(go2_ctrl go2_lib)
 # =========================================================
 add_library(go2lidar_lib ${ADD_SRC_LIST})
 target_compile_definitions(go2lidar_lib PRIVATE USE_ROS2_VISION)
-ament_target_dependencies(go2lidar_lib rclcpp std_msgs)
+target_link_libraries(go2lidar_lib rclcpp::rclcpp ${std_msgs_TARGETS})
 
 add_executable(go2lidar_ctrl main.cpp)
 target_compile_definitions(go2lidar_ctrl PRIVATE USE_ROS2_VISION)
-target_link_libraries(go2lidar_ctrl go2lidar_lib)
-ament_target_dependencies(go2lidar_ctrl rclcpp std_msgs)
+target_link_libraries(go2lidar_ctrl go2lidar_lib rclcpp::rclcpp ${std_msgs_TARGETS})

@@ -9,6 +9,9 @@
 #ifdef USE_ROS2_VISION
     #include <rclcpp/rclcpp.hpp>
     #include <std_msgs/msg/float32_multi_array.hpp>
+    #include <atomic>
+    #include <chrono>
+    #include <memory>
     #include <mutex>
     #include <thread>
 #endif
@@ -19,46 +22,122 @@ namespace isaaclab {
         struct ROS2HeightSubscriber {
             std::vector<float> latest_heights;
             std::mutex mtx;
+            std::mutex lifecycle_mtx;
             rclcpp::Node::SharedPtr node;
             rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr sub;
+            std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor;
             std::thread spin_thread;
-            bool initialized = false;
+            std::atomic<bool> initialized{false};
+            std::atomic<bool> stop_requested{false};
+            bool shutting_down = false;
+            bool owns_rclcpp_context = false;
 
-            ROS2HeightSubscriber() : latest_heights(187, 0.0f) {}
+            ROS2HeightSubscriber() : latest_heights(187, -0.15f) {}
+
+            ~ROS2HeightSubscriber() {
+                shutdown();
+            }
+
+            ROS2HeightSubscriber(const ROS2HeightSubscriber&) = delete;
+            ROS2HeightSubscriber& operator=(const ROS2HeightSubscriber&) = delete;
 
             void init() {
-                if (initialized) return;
-                
+                if (initialized.load(std::memory_order_acquire)) return;
+
+                std::lock_guard<std::mutex> lock(lifecycle_mtx);
+                if (initialized.load(std::memory_order_relaxed) || shutting_down) return;
+
+                stop_requested.store(false, std::memory_order_release);
+
                 // 1. Inicializar rclcpp si el ejecutable principal no lo ha hecho
                 if (!rclcpp::ok()) {
                     int argc = 0;
                     char **argv = nullptr;
                     rclcpp::init(argc, argv);
+                    owns_rclcpp_context = true;
                 }
 
-                // 2. Crear el nodo y la suscripción
+                // 2. Crear el nodo, la suscripción y un executor dedicado cancelable
                 node = rclcpp::Node::make_shared("ia_vision_subscriber");
                 sub = node->create_subscription<std_msgs::msg::Float32MultiArray>(
                     "/ut/perception/height_vector", rclcpp::SensorDataQoS(),
                     [this](const std_msgs::msg::Float32MultiArray::SharedPtr msg) {
-                        std::lock_guard<std::mutex> lock(mtx);
+                        std::lock_guard<std::mutex> data_lock(mtx);
                         if (msg->data.size() == 187) {
                             latest_heights = msg->data;
                         }
                     });
 
-                // 3. Lanzar el hilo que actualiza los mensajes constantemente
-                spin_thread = std::thread([this]() {
-                    rclcpp::spin(node);
+                executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+                executor->add_node(node);
+
+                // 3. Lanzar el hilo administrado (joinable) con bucle cancelable
+                auto exec = executor;
+                spin_thread = std::thread([this, exec]() {
+                    while (!stop_requested.load(std::memory_order_acquire) && rclcpp::ok()) {
+                        exec->spin_once(std::chrono::milliseconds(50));
+                    }
                 });
-                spin_thread.detach();
-                
-                initialized = true;
+
+                initialized.store(true, std::memory_order_release);
+            }
+
+            void shutdown() {
+                std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> exec_to_stop;
+                std::thread thread_to_join;
+                rclcpp::Node::SharedPtr node_to_remove;
+                bool should_shutdown_rclcpp = false;
+
+                {
+                    std::lock_guard<std::mutex> lock(lifecycle_mtx);
+                    shutting_down = true;
+                    stop_requested.store(true, std::memory_order_release);
+                    if (!initialized.load(std::memory_order_relaxed) &&
+                        !spin_thread.joinable() && !executor && !node) {
+                        return;
+                    }
+                    initialized.store(false, std::memory_order_release);
+                    exec_to_stop = executor;
+                    node_to_remove = node;
+                    thread_to_join = std::move(spin_thread);
+                    should_shutdown_rclcpp = owns_rclcpp_context;
+                    owns_rclcpp_context = false;
+                }
+
+                // 1. Desbloquear spin_once() antes de esperar al hilo
+                if (exec_to_stop) {
+                    exec_to_stop->cancel();
+                }
+
+                // 2. Esperar a que termine el hilo secundario (evitando self-join)
+                if (thread_to_join.joinable()) {
+                    if (thread_to_join.get_id() != std::this_thread::get_id()) {
+                        thread_to_join.join();
+                    } else {
+                        thread_to_join.detach();
+                    }
+                }
+
+                // 3. Liberar recursos ROS 2 solo cuando el callback ya no puede ejecutarse
+                if (exec_to_stop && node_to_remove) {
+                    exec_to_stop->remove_node(node_to_remove);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(lifecycle_mtx);
+                    sub.reset();
+                    node.reset();
+                    executor.reset();
+                }
+
+                // 4. Cerrar rclcpp solo si este suscriptor creó el contexto
+                if (should_shutdown_rclcpp && rclcpp::ok()) {
+                    rclcpp::shutdown();
+                }
             }
         };
 
         // Instancia global única del escáner
-        static ROS2HeightSubscriber g_height_subscriber;
+        inline ROS2HeightSubscriber g_height_subscriber;
         #endif
 
         REGISTER_OBSERVATION(base_ang_vel){
